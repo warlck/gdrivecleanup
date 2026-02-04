@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 
 	"golang.org/x/oauth2"
@@ -27,20 +28,69 @@ func getClient(config *oauth2.Config) *http.Client {
 }
 
 func getTokenFromWeb(config *oauth2.Config) *oauth2.Token {
+	// Use a local redirect URI
+	config.RedirectURL = "http://localhost:8085/callback"
+
 	authURL := config.AuthCodeURL("state-token", oauth2.AccessTypeOffline)
-	fmt.Printf("Go to the following link in your browser:\n%v\n", authURL)
-	fmt.Print("Enter authorization code: ")
+	fmt.Printf("Opening browser for authorization...\n")
+	fmt.Printf("If the browser doesn't open, go to:\n%v\n\n", authURL)
+
+	// Try to open browser automatically
+	openBrowser(authURL)
+
+	// Channel to receive the auth code
+	codeChan := make(chan string)
+	errChan := make(chan error)
+
+	// Start local server to capture the callback
+	server := &http.Server{Addr: ":8085"}
+
+	http.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+		code := r.URL.Query().Get("code")
+		if code == "" {
+			errChan <- fmt.Errorf("no code in callback")
+			fmt.Fprintf(w, "<html><body><h1>Error</h1><p>No authorization code received.</p></body></html>")
+			return
+		}
+		fmt.Fprintf(w, "<html><body><h1>Success!</h1><p>Authorization complete. You can close this window.</p></body></html>")
+		codeChan <- code
+	})
+
+	go func() {
+		if err := server.ListenAndServe(); err != http.ErrServerClosed {
+			errChan <- err
+		}
+	}()
+
+	fmt.Println("Waiting for authorization...")
 
 	var authCode string
-	if _, err := fmt.Scan(&authCode); err != nil {
-		log.Fatalf("Unable to read authorization code: %v", err)
+	select {
+	case authCode = <-codeChan:
+		fmt.Println("Authorization code received!")
+	case err := <-errChan:
+		log.Fatalf("Error during authorization: %v", err)
 	}
+
+	// Shutdown the server
+	server.Shutdown(context.Background())
 
 	tok, err := config.Exchange(context.TODO(), authCode)
 	if err != nil {
 		log.Fatalf("Unable to retrieve token from web: %v", err)
 	}
 	return tok
+}
+
+func openBrowser(url string) {
+	var err error
+	switch {
+	default:
+		err = exec.Command("open", url).Start() // macOS
+	}
+	if err != nil {
+		log.Printf("Failed to open browser: %v", err)
+	}
 }
 
 func tokenFromFile(file string) (*oauth2.Token, error) {
